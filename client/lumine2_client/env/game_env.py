@@ -99,7 +99,7 @@ class ActionTimer:
 
 class GeneralGameEnv(gym.Env):
     def __init__(self, obs_fps=5, action_fps=30, monitor_index=1,
-                 *, stop_event=None, process_name=None, crop_to_window=True):
+                 *, stop_event=None, process_name=None, crop_to_window=True, require_window_crop=False):
         super().__init__()
         if obs_fps <= 0 or action_fps < obs_fps:
             raise ValueError("Expected action_fps >= obs_fps > 0")
@@ -113,6 +113,7 @@ class GeneralGameEnv(gym.Env):
         self._action_timer = None
         self.monitor_index = monitor_index
         self.crop_to_window = crop_to_window
+        self.require_window_crop = require_window_crop
         self._monitor_rect = self._get_monitor_rect(monitor_index)
         self._last_crop_size = None
         self.observation_space = spaces.Box(low=0, high=255, shape=(1080, 1920, 3), dtype=np.uint8)
@@ -181,18 +182,20 @@ class GeneralGameEnv(gym.Env):
 
     def _crop_frame_to_window(self, frame):
         if not self.crop_to_window or sys.platform != "win32":
+            if self.require_window_crop:
+                raise RuntimeError("Vision API requires a Windows game-window capture")
             return frame
         try:
             import win32gui
-            hwnd = (self.game_hwnd
-                    if (self.game_hwnd and win32gui.IsWindow(self.game_hwnd))
-                    else win32gui.GetForegroundWindow())
+            hwnd = self.game_hwnd
+            if not self.require_window_crop and (not hwnd or not win32gui.IsWindow(hwnd)):
+                hwnd = win32gui.GetForegroundWindow()
             if not hwnd or not win32gui.IsWindow(hwnd) or win32gui.IsIconic(hwnd):
-                return frame
+                raise ValueError("game window is unavailable")
             # Use client area (excludes title bar & window borders) in physical screen coords.
             _, _, cw, ch = win32gui.GetClientRect(hwnd)
             if cw < 64 or ch < 64:
-                return frame
+                raise ValueError("game window is too small")
             left, top = win32gui.ClientToScreen(hwnd, (0, 0))
             right, bottom = left + cw, top + ch
             mon_left, mon_top = self._monitor_rect[0], self._monitor_rect[1]
@@ -200,16 +203,19 @@ class GeneralGameEnv(gym.Env):
                 import win32api
                 hmon = win32api.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
                 mon_rect = win32api.GetMonitorInfo(hmon)["Monitor"]
+                if self.require_window_crop and tuple(mon_rect) != self._monitor_rect:
+                    raise ValueError("game window is on a different monitor")
                 mon_left, mon_top = mon_rect[0], mon_rect[1]
             except Exception:
-                pass
+                if self.require_window_crop:
+                    raise
             fh, fw = frame.shape[:2]
             x1 = max(0, min(fw, left - mon_left))
             y1 = max(0, min(fh, top - mon_top))
             x2 = max(0, min(fw, right - mon_left))
             y2 = max(0, min(fh, bottom - mon_top))
             if (x2 - x1) < 64 or (y2 - y1) < 64:
-                return frame
+                raise ValueError("game window is outside the captured monitor")
             size = (x2 - x1, y2 - y1)
             if size != self._last_crop_size:
                 self._last_crop_size = size
@@ -218,7 +224,9 @@ class GeneralGameEnv(gym.Env):
             if x1 == 0 and y1 == 0 and x2 == fw and y2 == fh:
                 return frame
             return frame[y1:y2, x1:x2].copy()
-        except Exception:
+        except Exception as exc:
+            if self.require_window_crop:
+                raise RuntimeError(f"Cannot crop the selected game window: {exc}") from exc
             return frame
 
     def _init_capture(self):

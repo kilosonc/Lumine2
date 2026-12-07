@@ -3,6 +3,7 @@
 from collections import deque
 from dataclasses import dataclass
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+import json
 import time
 
 from lumine2_client.step_log import StepLogger
@@ -366,8 +367,90 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
             logger.close()
 
 
+def run_vision_loop(game, model, args, fout, *, system_prompt):
+    from lumine2_client.env.mouse_guard import UserMouseGuard
+    from lumine2_client.model.inference import error_details, process_frame
+    from lumine2_client.model.vision_api import MAX_ACTION_AGE_SECONDS, parse_vision_action
+
+    # A later screenshot must show the result of the previous action.
+    recent_actions = deque(maxlen=4)
+    retry = RetryBackoff()
+    failures = step = 0
+    logger = StepLogger(fout)
+    try:
+        game.reset()
+        with UserMouseGuard(pause_seconds=args.user_mouse_pause_ms / 1000) as mouse_guard:
+            while args.max_steps == 0 or step < args.max_steps:
+                logger.check()
+                while mouse_guard.is_paused():
+                    game._wait(0.05)
+
+                frame, metadata = game.observe()
+                captured_at = time.monotonic() - metadata["observation_age_ms"] / 1000
+                focused_window = game.continuity_focus()
+                if not focused_window:
+                    game._wait(0.05)
+                    continue
+                image = process_frame(frame)
+                if not image:
+                    raise RuntimeError("Cannot encode the game-window screenshot")
+                messages = [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": [
+                        {"type": "text", "text": "Recently executed actions: " + json.dumps(list(recent_actions))},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image}"}},
+                    ]},
+                ]
+                started = time.monotonic()
+                step += 1
+                record = dict(metadata, observation_index=step - 1, mode="vision_api")
+                phase = "request"
+                fatal_error = None
+                executed_index = None
+                decision = None
+                try:
+                    content = model.complete(messages)
+                    phase = "parse"
+                    decision, action = parse_vision_action(content)
+                    record.update(decision=decision, action_string=action)
+                except (RuntimeError, ValueError) as exc:
+                    retryable = error_details(exc, phase).get("retryable", False)
+                    record.update(error=str(exc), error_phase=phase, action_status="inference_error")
+                    failures += 1
+                    retry.defer()
+                    if not retryable or failures >= INVALID_ACTION_RESET_THRESHOLD:
+                        fatal_error = exc
+                else:
+                    failures = 0
+                    retry.reset()
+                record.update(inference_finished_at_unix=time.time(),
+                              inference_latency_ms=(time.monotonic() - started) * 1000)
+                if decision is not None:
+                    elapsed = time.monotonic() - captured_at
+                    if (elapsed > MAX_ACTION_AGE_SECONDS or game.continuity_focus() != focused_window
+                            or mouse_guard.is_paused()):
+                        record["action_status"] = "discarded"
+                    elif action:
+                        game.step(action)
+                        recent_actions.append(decision)
+                        record["action_status"] = "executed"
+                        executed_index = step - 1
+                    else:
+                        record["action_status"] = "wait"
+                logger.submit(record, step, executed_index)
+                if fatal_error is not None:
+                    raise fatal_error
+                if args.max_steps == 0 or step < args.max_steps:
+                    game._wait(max(1.0, retry.remaining()))
+    finally:
+        try:
+            game._execute_no_op_action()
+        finally:
+            logger.close()
+
+
 def main(argv=None):
-    run_evaluation(run_loop, argv)
+    run_evaluation(run_loop, argv, vision_loop=run_vision_loop)
 
 
 if __name__ == "__main__":

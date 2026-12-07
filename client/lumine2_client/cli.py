@@ -38,6 +38,8 @@ def parse_args(argv=None):
                         help=f"JSON config file (default: {CONFIG_PATH.name} in the client directory)")
     parser.add_argument("--model-api-url", metavar="URL",
                         help="Use a compatible model service for this run; overrides MODEL_API_URL and MODEL_BASE_URL")
+    parser.add_argument("--vision-api", action="store_true",
+                        help="Send game-window screenshots to a vision API for short, low-frequency actions")
     args = parser.parse_args(argv)
     if args.model_api_url is not None:
         from lumine2_client.model.client import normalize_endpoint
@@ -58,6 +60,8 @@ def parse_args(argv=None):
         parser.error("--user-mouse-pause-ms must be finite and >= 0")
     if args.monitor_index < 1 or args.max_steps < 0:
         parser.error("--monitor-index must be >= 1 and --max-steps must be >= 0")
+    if args.vision_api and args.no_crop_window:
+        parser.error("--vision-api requires game-window capture")
     args.frame_size = args.frame_size or os.environ.get("LUMINE_FRAME_SIZE") or DEFAULT_FRAME_SIZE
     try:
         parse_frame_size(args.frame_size)
@@ -132,16 +136,27 @@ def build_system_prompt(template, instruction, history_rounds=None):
     return template.replace("<instruction>", instruction)
 
 
-def run_evaluation(run_loop, argv=None):
+def run_evaluation(run_loop, argv=None, *, vision_loop=None):
     args = parse_args(argv)
     games = list_games()
     select_game(args, games)
     apply_config(args, games)
+    if args.vision_api and not args.process_name:
+        raise ValueError("--vision-api requires a process name in the game config or --process-name")
     print(f"Instruction: {args.instruction}", flush=True)
     print(f"Keys released at batch handoff: {', '.join(sorted(args.handoff_release_keys)) or '(none)'}", flush=True)
     from lumine2_client.env.game_env import GeneralGameEnv
     from lumine2_client.model.client import make_model_client
     from lumine2_client.model.inference import set_target_frame_size
+    if args.vision_api:
+        from lumine2_client.model.vision_api import build_vision_prompt, make_vision_api_client
+
+        client = make_vision_api_client(endpoint=args.model_api_url)
+        game_prompt = (GAME_ROOT / f"{args.game}.txt").read_text(encoding="utf-8-sig")
+        system_prompt = build_vision_prompt(game_prompt, args.game, args.instruction)
+        print(f"Vision API: {client.model} at {client.api_url}", flush=True)
+    else:
+        client = make_model_client(endpoint=args.model_api_url)
     resolved_size = set_target_frame_size(args.frame_size)
     size_label = f"{resolved_size[0]}x{resolved_size[1]}" if resolved_size else "auto (capped at 1920x1080)"
     print(f"Capture: {'full monitor' if args.no_crop_window else 'game window crop'} -> model input {size_label}", flush=True)
@@ -152,14 +167,15 @@ def run_evaluation(run_loop, argv=None):
     print(f"Execution log: {save_path.resolve()}", flush=True)
     print("Press Ctrl+F12 to stop at any time (Ctrl+C also works).", flush=True)
     try:
-        with StopController() as stop, make_model_client(endpoint=args.model_api_url) as client:
-            server_config = stop.call(client.check_server_config, log_path=save_path)
-            prompt = load_prompt(args.game, client.mode)
-            system_prompt = build_system_prompt(
-                prompt, args.instruction, server_config.get("reasoning_history_rounds"))
+        with client, StopController() as stop:
             model = InterruptibleModel(client, stop)
-            # Reset before the countdown so server setup cannot consume switch time.
-            model.reset()
+            if not args.vision_api:
+                server_config = stop.call(client.check_server_config, log_path=save_path)
+                prompt = load_prompt(args.game, client.mode)
+                system_prompt = build_system_prompt(
+                    prompt, args.instruction, server_config.get("reasoning_history_rounds"))
+                # Reset before the countdown so server setup cannot consume switch time.
+                model.reset()
             if args.process_name:
                 print(f"Model ready; focusing game process {args.process_name} in {args.start_delay:g}s.", flush=True)
             else:
@@ -168,10 +184,12 @@ def run_evaluation(run_loop, argv=None):
             game = GeneralGameEnv(obs_fps=OBS_FPS, action_fps=ACTION_FPS,
                                   monitor_index=args.monitor_index, stop_event=stop.event,
                                   process_name=args.process_name,
-                                  crop_to_window=not args.no_crop_window)
+                                  crop_to_window=not args.no_crop_window,
+                                  require_window_crop=args.vision_api)
             try:
                 with save_path.open("a", encoding="utf-8") as fout:
-                    run_loop(game, model, args, fout, system_prompt=system_prompt)
+                    loop = vision_loop if args.vision_api else run_loop
+                    loop(game, model, args, fout, system_prompt=system_prompt)
             finally:
                 game.close()
     except KeyboardInterrupt:

@@ -200,17 +200,13 @@ class ModelClient:
 
 
     def complete(self, messages: list, model=None, *, observation_index=None) -> str:
-        from time import perf_counter, time as wall_time
-
         self.last_reasoning_context = None
-        self.last_request_timing = None
         payload = {
             "model": model or self.model,
             "messages": messages,
             "max_tokens": self.max_tokens,
             "stream": False,
         }
-        headers = {"Content-Type": "application/json", **self._authorization()}
         if self.reasoning_history:
             payload["include_reasoning_context"] = True
             if observation_index is not None:
@@ -222,9 +218,24 @@ class ModelClient:
             # Instant mode: the server forces <|action_start|> and masks all
             # thought markers (action_only_v1), so replies are actions only.
             payload["action_only"] = True
+        body = self._complete_request(payload)
+        content = _response_content(body)
+        if self.reasoning_history:
+            # Thought images live in the observation log; the server returns references.
+            context = body.get("reasoning_context")
+            if not isinstance(context, dict) or not isinstance(context.get("history"), list):
+                raise RuntimeError("Server must return reasoning_context.history in reasoning mode")
+            self.last_reasoning_context = context
+        return content
+
+    def _complete_request(self, payload):
+        from time import perf_counter, time as wall_time
+
+        self.last_request_timing = None
         encode_started = perf_counter()
         encoded_payload = orjson.dumps(payload)
         encode_ms = (perf_counter() - encode_started) * 1000
+        headers = {"Content-Type": "application/json", **self._authorization()}
         request_id = uuid.uuid4().hex
         headers["X-Evaluation-Request-Id"] = request_id
         try:
@@ -268,28 +279,19 @@ class ModelClient:
             ) from exc
         except requests.RequestException as exc:
             raise RuntimeError(f"Model API request failed: {exc}") from exc
+        return body
 
-        try:
-            content = body["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as exc:
-            raise RuntimeError(
-                f"Unexpected API response: {json.dumps(body)[:500]}"
-            ) from exc
 
-        if isinstance(content, list):
-            content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
-        if not isinstance(content, str) or not content.strip():
-            raise RuntimeError("Model API returned an empty message")
-        if not self.reasoning_history:
-            # Instant mode: the server owns the sliding window; nothing to track here.
-            return content
-        # The server returns the sparse reasoning prefix it actually used, as
-        # text with image_ref placeholders; images live in the observation log.
-        context = body.get("reasoning_context")
-        if not isinstance(context, dict) or not isinstance(context.get("history"), list):
-            raise RuntimeError("Server must return reasoning_context.history in reasoning mode")
-        self.last_reasoning_context = context
-        return content
+def _response_content(body):
+    try:
+        content = body["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise RuntimeError(f"Unexpected API response: {json.dumps(body)[:500]}") from exc
+    if isinstance(content, list):
+        content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
+    if not isinstance(content, str) or not content.strip():
+        raise RuntimeError("Model API returned an empty message")
+    return content
 
 
 

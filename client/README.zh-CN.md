@@ -76,6 +76,19 @@ python run.py --game cyberpunk_2077_en --model-api-url http://127.0.0.1:8765
 
 分机部署时，将示例中的 `MODEL_API_URL` 替换为 `http://<服务器地址>:<端口>/v1/chat/completions`，端口须与 Server 一致。完整流程与日志说明见[安装指南](docs/INSTALL.zh-CN.md)，连接参数见[配置附录](docs/CONFIGURATION.zh-CN.md#connection)。
 
+### 使用通用视觉 API
+
+`--vision-api` 默认连接 Gemini 3.5 Flash-Lite，只需安装 Windows 客户端。在 `client/.env` 中设置 `GEMINI_API_KEY`，然后打开游戏并运行下面的命令。
+
+```powershell
+.\.venv\Scripts\python.exe run.py --vision-api --game cyberpunk_2077_cn `
+  --instruction "看到交互提示时，执行一次对应的按键" --max-steps 10
+```
+
+客户端会将选定窗口区域的截图发给 API。每次回复最多执行一次短按键或相对鼠标移动，松开输入后再等待至少一秒。超时和格式错误的回复不会产生动作。可按 **Ctrl+F12** 停止。
+
+连接其他支持图片输入和 `json_schema` 结构化输出的 Chat Completions 服务时，在 `client/.env` 中设置 `VISION_API_URL`（完整的 HTTPS 补全地址）、`VISION_API_MODEL` 和 `VISION_API_KEY`。`--model-api-url` 可覆盖本次地址。游戏进程名来自 `config.json`，也可通过 `--process-name` 指定。将游戏窗口放在 `--monitor-index` 对应的显示器上。
+
 ### 可选的自适应移动续接
 
 默认沿用已有的批次松键配置。若希望在等待下一批动作时短暂保持已按住的移动键，可把以下设置合并到现有配置中。

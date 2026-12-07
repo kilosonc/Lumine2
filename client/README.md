@@ -76,6 +76,19 @@ The option takes precedence over `MODEL_API_URL` and `MODEL_BASE_URL` for that i
 
 For a separate Linux server, replace `MODEL_API_URL` in the example with `http://<server-address>:<port>/v1/chat/completions`, matching the server port. See [installation](docs/INSTALL.md) for the full workflow and logs, and [connection settings](docs/CONFIGURATION.md#connection) for connection options.
 
+### Use a general-purpose vision API
+
+`--vision-api` defaults to Gemini 3.5 Flash-Lite and uses the Windows client by itself. Set `GEMINI_API_KEY` in `client/.env`, open your game, and run:
+
+```powershell
+.\.venv\Scripts\python.exe run.py --vision-api --game cyberpunk_2077_en `
+  --instruction "Press the interaction key when the corresponding prompt is visible" --max-steps 10
+```
+
+The client sends screenshots cropped to the selected game window. Each reply can trigger one short key press or relative mouse movement. The client releases inputs and waits at least one second before the next request. Timed-out or invalid replies produce no action. Press **Ctrl+F12** to stop.
+
+To use another Chat Completions endpoint with vision and `json_schema` support, set `VISION_API_URL` (the full HTTPS completion URL), `VISION_API_MODEL`, and `VISION_API_KEY` in `client/.env`. `--model-api-url` can override the endpoint for one run. Set the game process name in `config.json` or pass `--process-name`. Keep the game on the display selected by `--monitor-index`.
+
 ### Optional adaptive movement handoff
 
 The default handoff uses the existing release-key configuration. To continue a held movement while the next action is pending, merge these settings into your game's configuration.
