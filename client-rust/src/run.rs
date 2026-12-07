@@ -11,7 +11,8 @@ use anyhow::{Context, Result, bail, ensure};
 use image::{DynamicImage, GenericImageView};
 use serde_json::{Value, json};
 
-use crate::action::{ACTION_HZ, Batch, Decision, Slice};
+use crate::action::{ACTION_HZ, Decision, Slice};
+use crate::agent::Session;
 use crate::api::{ApiError, Backend, Reply, Stop, Stopped, VISION_DEADLINE, encode_frame};
 use crate::config::{ContinuityMode, Plan, PromptMode, Settings};
 
@@ -131,7 +132,11 @@ async fn run_session(
         )));
         sleep_or_stop(plan.start_delay, &stop).await?;
         let mut game = crate::windows_game::WindowsGame::open(&plan, &stop).await?;
-        let result = run_game(&mut game, &backend, &prompt, &plan, &stop, &mut log, report).await;
+        let result = if plan.vision_agent {
+            run_agent_game(&mut game, &backend, &prompt, &plan, &stop, &mut log, report).await
+        } else {
+            run_game(&mut game, &backend, &prompt, &plan, &stop, &mut log, report).await
+        };
         let release = game.release_except(&BTreeSet::new());
         let flushed = log.finish();
         release?;
@@ -323,8 +328,9 @@ impl Latency {
 struct Playback<'a> {
     plan: &'a Plan,
     stop: &'a Stop,
-    batch: &'a Batch,
+    batch: &'a [Slice],
     mouse_epoch: u64,
+    scene: Option<&'a FrameData>,
     next: Option<(Instant, &'a RefCell<Option<Inference>>)>,
     prediction: Duration,
 }
@@ -332,6 +338,7 @@ struct Playback<'a> {
 #[derive(Default)]
 struct PlaybackOutcome {
     started: Option<f64>,
+    started_tick: Option<Instant>,
     ended: Option<f64>,
     slices_ms: Option<f64>,
     handoff_reason: Option<&'static str>,
@@ -343,21 +350,34 @@ impl Playback<'_> {
     async fn execute(&self, game: &mut impl Game) -> Result<PlaybackOutcome> {
         let mut outcome = PlaybackOutcome::default();
         if !allowed(game, self.mouse_epoch, self.stop) {
+            outcome.handoff_reason = Some("focus_or_operator_changed");
             game.release_except(&BTreeSet::new())?;
             return Ok(outcome);
         }
         let before = game.latest()?;
+        if self
+            .scene
+            .is_some_and(|scene| !same_scene(scene, before.as_ref()))
+        {
+            outcome.handoff_reason = Some("scene_changed");
+            game.release_except(&BTreeSet::new())?;
+            return Ok(outcome);
+        }
         let started = Instant::now();
         outcome.started = Some(unix_time());
+        outcome.started_tick = Some(started);
         let played = self.play(game).await;
         let finished = Instant::now();
         outcome.slices_ms = Some(ms(finished.duration_since(started)));
         let result = match played {
-            Ok(true) => {
+            Ok(None) => {
                 self.handoff(game, before.as_ref(), finished, &mut outcome)
                     .await
             }
-            Ok(false) => Ok(BTreeSet::new()),
+            Ok(Some(reason)) => {
+                outcome.handoff_reason = Some(reason);
+                Ok(BTreeSet::new())
+            }
             Err(error) => Err(error),
         };
         if let Ok(keep) = &result {
@@ -370,32 +390,37 @@ impl Playback<'_> {
         Ok(outcome)
     }
 
-    async fn play(&self, game: &mut impl Game) -> Result<bool> {
+    async fn play(&self, game: &mut impl Game) -> Result<Option<&'static str>> {
         let duration = Duration::from_secs_f64(1.0 / f64::from(ACTION_HZ));
         for slice in self.batch {
             if !allowed(game, self.mouse_epoch, self.stop) {
-                return Ok(false);
+                return Ok(Some("focus_or_operator_changed"));
+            }
+            if let Some(scene) = self.scene
+                && !same_scene(scene, game.latest()?.as_ref())
+            {
+                return Ok(Some("scene_changed"));
             }
             let deadline = Instant::now() + duration;
             if let Err(error) = game.slice(slice, self.stop) {
                 if !allowed(game, self.mouse_epoch, self.stop) {
-                    return Ok(false);
+                    return Ok(Some("focus_or_operator_changed"));
                 }
                 return Err(error);
             }
             while Instant::now() < deadline {
                 if !allowed(game, self.mouse_epoch, self.stop) {
-                    return Ok(false);
+                    return Ok(Some("focus_or_operator_changed"));
                 }
                 let interval = deadline
                     .saturating_duration_since(Instant::now())
                     .min(Duration::from_millis(5));
                 if sleep_or_stop(interval, self.stop).await.is_err() {
-                    return Ok(false);
+                    return Ok(Some("stopped"));
                 }
             }
         }
-        Ok(true)
+        Ok(None)
     }
 
     async fn handoff(
@@ -414,7 +439,7 @@ impl Playback<'_> {
         let mut eligible = game.active_keys().clone();
         if adaptive {
             eligible.retain(|key| self.plan.continuous.contains(key));
-            for slice in &self.batch[4..] {
+            for slice in self.batch.iter().rev().take(2) {
                 if slice.0 != [0, 0, 0] || !slice.1.is_subset(&self.plan.continuous) {
                     eligible.clear();
                     break;
@@ -545,14 +570,157 @@ fn fresh_progress(
     if !visual {
         return true;
     }
-    let change = previous
+    let change = scene_delta(previous, current);
+    change < 0.23 && (!motion || (current.sequence > previous.sequence && change >= 0.006))
+}
+
+fn scene_delta(reference: &FrameData, current: &FrameData) -> f64 {
+    let change = reference
         .signature
         .iter()
         .zip(current.signature)
-        .map(|(a, b)| u32::from(a.abs_diff(b)))
+        .map(|(first, second)| u32::from(first.abs_diff(second)))
         .sum::<u32>();
-    let change = f64::from(change) / (255.0 * 240.0);
-    change < 0.23 && (!motion || (current.sequence > previous.sequence && change >= 0.006))
+    f64::from(change) / (255.0 * 240.0)
+}
+
+fn same_scene(reference: &FrameData, current: Option<&FrameData>) -> bool {
+    current.is_some_and(|frame| {
+        frame.sequence >= reference.sequence
+            && frame.captured.elapsed() <= FRAME_MAX_AGE
+            && frame.image.dimensions() == reference.image.dimensions()
+            && scene_delta(reference, frame) < 0.23
+    })
+}
+
+pub async fn run_agent_game(
+    game: &mut impl Game,
+    backend: &Backend,
+    prompt: &str,
+    plan: &Plan,
+    stop: &Stop,
+    log: &mut Log,
+    report: &impl Fn(Event),
+) -> Result<()> {
+    let mut session = Session::default();
+    let mut newer_than = None;
+    let mut failures = 0;
+    for index in 0.. {
+        if plan.max_steps != 0 && index >= plan.max_steps {
+            break;
+        }
+        let frame = observe(game, stop, newer_than.take()).await?;
+        let mouse_epoch = game.mouse_epoch();
+        let pixels = Arc::clone(&frame.image);
+        let viewport = plan.frame_size;
+        let jpeg = tokio::task::spawn_blocking(move || encode_frame(&pixels, viewport)).await??;
+        let user = session.user_message(&jpeg);
+        let images = user["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item["type"] == "image_url")
+            .count();
+        let requested = Instant::now();
+        let response = backend.complete_agent(prompt, user, stop).await;
+        let mut row = json!({"mode":"vision_agent","step":index+1,"timestamp":unix_time(),
+            "observation_frame_id":frame.sequence,"images_for_model":images,
+            "inference_latency_ms":ms(requested.elapsed())});
+        let reply = match response {
+            Ok(reply) => reply,
+            Err(error) => {
+                game.release_except(&BTreeSet::new())?;
+                row["action_status"] = json!("inference_error");
+                row["error"] = json!(error.message);
+                log.write(row.clone())?;
+                report(Event::Step(row));
+                stop.check()?;
+                failures += 1;
+                if !error.retryable || failures >= 5 {
+                    return Err(error.into());
+                }
+                sleep_or_stop(Duration::from_millis(250 * failures), stop).await?;
+                continue;
+            }
+        };
+        failures = 0;
+        row["latency_ms"] = json!(ms(reply.latency));
+        row["request_id"] = json!(reply.request_id);
+        row["usage"] = reply.usage;
+        row["decision"] = json!(reply.turn);
+        row["action_string"] = json!(reply.schedule);
+        let blocked = if frame.captured.elapsed() > VISION_DEADLINE {
+            Some("expired_observation")
+        } else if !allowed(game, mouse_epoch, stop) {
+            Some("focus_or_operator_changed")
+        } else if !same_scene(&frame, game.latest()?.as_ref()) {
+            Some("scene_changed")
+        } else {
+            None
+        };
+        let (status, accepted) = if let Some(reason) = blocked {
+            game.release_except(&BTreeSet::new())?;
+            row["action_reason"] = json!(reason);
+            ("discarded", false)
+        } else if reply.schedule.is_empty() {
+            game.release_except(&BTreeSet::new())?;
+            (
+                if reply.turn.complete {
+                    "complete"
+                } else {
+                    "wait"
+                },
+                true,
+            )
+        } else {
+            let playback = Playback {
+                plan,
+                stop,
+                batch: &reply.schedule,
+                mouse_epoch,
+                scene: Some(&frame),
+                next: None,
+                prediction: Duration::ZERO,
+            };
+            let outcome = playback.execute(game).await?;
+            row["action_reason"] = json!(outcome.handoff_reason);
+            row["capture_to_action_ms"] = json!(
+                outcome
+                    .started_tick
+                    .map(|at| ms(at.saturating_duration_since(frame.captured)))
+            );
+            row["action_slices_duration_ms"] = json!(outcome.slices_ms);
+            if outcome.started.is_some() {
+                // Never judge an action against a frame captured before it finished.
+                newer_than = Some(Instant::now());
+            }
+            (
+                if outcome.completed {
+                    "executed"
+                } else if outcome.started.is_some() {
+                    "interrupted"
+                } else {
+                    "discarded"
+                },
+                outcome.completed,
+            )
+        };
+        if accepted {
+            session.record(jpeg, reply.turn);
+        }
+        row["action_status"] = json!(status);
+        row["active_goal"] = json!(session.goal());
+        log.write(row.clone())?;
+        report(Event::Step(row));
+        if status == "complete" {
+            break;
+        }
+        if status != "executed" && (plan.max_steps == 0 || index + 1 < plan.max_steps) {
+            sleep_or_stop(Duration::from_millis(500), stop).await?;
+        }
+    }
+    game.release_except(&BTreeSet::new())?;
+    Ok(())
 }
 
 pub async fn run_game(
@@ -680,6 +848,7 @@ pub async fn run_game(
                 stop,
                 batch,
                 mouse_epoch: current.mouse_epoch,
+                scene: None,
                 next: observation.as_ref().map(|next| (next.requested, &slot)),
                 prediction: latency.prediction(),
             };
@@ -761,6 +930,11 @@ fn write_step(
             json!(playback.started.map(|at| (at - origin) * 1_000.0));
         row["action_finished_elapsed_ms"] = json!(playback.ended.map(|at| (at - origin) * 1_000.0));
         row["action_slices_duration_ms"] = json!(playback.slices_ms);
+        row["capture_to_action_ms"] = json!(
+            playback
+                .started_tick
+                .map(|at| ms(at.saturating_duration_since(current.frame.captured)))
+        );
         row["action_continuity"] =
             json!({"reason":playback.handoff_reason,"extension_ms":playback.extension_ms});
     }
@@ -773,6 +947,7 @@ fn write_step(
             row["decision"] = json!(reply.decision);
             row["request_id"] = json!(reply.request_id);
             row["server_timing"] = json!(reply.timing);
+            row["usage"] = reply.usage.clone();
             if let Some(history) = &reply.history {
                 let mut context = history.clone();
                 row["reasoning_history"] = context
@@ -814,4 +989,90 @@ fn unix_time() -> f64 {
 }
 pub fn ms(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1_000.0
+}
+
+#[cfg(test)]
+mod agent_tests {
+    use super::*;
+    use crate::config::Options;
+    use clap::Parser;
+    use image::{Rgba, RgbaImage};
+
+    struct ChangingScene {
+        frame: FrameData,
+        keys: BTreeSet<String>,
+        sent: usize,
+    }
+
+    impl Game for ChangingScene {
+        fn latest(&self) -> Result<Option<FrameData>> {
+            Ok(Some(self.frame.clone()))
+        }
+        fn focused(&self) -> bool {
+            true
+        }
+        fn mouse_paused(&self) -> bool {
+            false
+        }
+        fn mouse_epoch(&self) -> u64 {
+            0
+        }
+        fn active_keys(&self) -> &BTreeSet<String> {
+            &self.keys
+        }
+        fn release_except(&mut self, keys: &BTreeSet<String>) -> Result<()> {
+            self.keys.retain(|key| keys.contains(key));
+            Ok(())
+        }
+        fn slice(&mut self, slice: &Slice, _: &Stop) -> Result<()> {
+            self.keys.clone_from(&slice.1);
+            self.sent += 1;
+            self.frame = FrameData::new(
+                1,
+                Instant::now(),
+                DynamicImage::ImageRgba8(RgbaImage::from_pixel(64, 64, Rgba([255; 4]))),
+            );
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_segment_aborts_after_scene_change_and_releases_keys() {
+        let options = Options::try_parse_from([
+            "client",
+            "--game",
+            "cyberpunk_2077_en",
+            "--vision-api",
+            "--vision-agent",
+        ])
+        .unwrap();
+        let plan = Settings::load().unwrap().prepare(options).unwrap();
+        let frame = FrameData::new(0, Instant::now(), DynamicImage::new_rgba8(64, 64));
+        let mut game = ChangingScene {
+            frame: frame.clone(),
+            keys: BTreeSet::new(),
+            sent: 0,
+        };
+        let slice = Slice([0, 0, 0], BTreeSet::from(["w".into()]));
+        let batch = [slice.clone(), slice];
+        let stop = Stop::default();
+        let playback = Playback {
+            plan: &plan,
+            stop: &stop,
+            batch: &batch,
+            scene: Some(&frame),
+            mouse_epoch: 0,
+            next: None,
+            prediction: Duration::ZERO,
+        };
+        let outcome = playback.execute(&mut game).await.unwrap();
+        assert!(!outcome.completed);
+        assert_eq!(outcome.handoff_reason, Some("scene_changed"));
+        assert_eq!(game.sent, 1);
+        assert!(game.keys.is_empty());
+
+        let stale = playback.execute(&mut game).await.unwrap();
+        assert!(stale.started.is_none());
+        assert_eq!(game.sent, 1);
+    }
 }

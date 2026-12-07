@@ -8,6 +8,20 @@ use lumine2_client_rs::run::{Event, run};
 
 fn main() -> Result<()> {
     let mut options = Options::parse();
+    if let Some(path) = &options.vision_replay {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&lumine2_client_rs::replay::run(path)?)?
+        );
+        return Ok(());
+    }
+    if let [baseline, agent] = options.vision_compare.as_slice() {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&lumine2_client_rs::replay::compare(baseline, agent)?)?
+        );
+        return Ok(());
+    }
     let settings = Settings::load()?;
     if options.game.is_none() {
         ensure!(

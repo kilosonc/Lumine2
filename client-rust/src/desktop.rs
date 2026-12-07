@@ -30,6 +30,7 @@ fn main() -> eframe::Result<()> {
 #[derive(PartialEq, Eq)]
 enum Mode {
     Screenshot,
+    Agent,
     Vision,
     Lumine,
 }
@@ -233,6 +234,7 @@ impl Desktop {
         options.start_delay = self.start_delay;
         options.user_mouse_pause_ms = self.mouse_pause;
         options.vision_api = vision;
+        options.vision_agent = self.mode == Mode::Agent;
         if self.mode == Mode::Screenshot {
             options.vision_screenshot = Some(PathBuf::from(
                 trimmed(&self.screenshot).ok_or_else(|| anyhow::anyhow!("Choose a screenshot"))?,
@@ -449,6 +451,12 @@ impl Desktop {
         }
         if let Some(result) = &self.result {
             ui.add_space(8.0);
+            if let Some(goal) = result["active_goal"]
+                .as_str()
+                .filter(|goal| !goal.is_empty())
+            {
+                ui.label(format!("Current goal · {goal}"));
+            }
             ui.label(RichText::new("Latest action").strong());
             let action = result
                 .get("decision")
@@ -521,6 +529,7 @@ impl Desktop {
             ui.add_enabled_ui(self.task.is_none(), |ui| {
                 ui.selectable_value(&mut self.mode, Mode::Screenshot, "Screenshot");
                 ui.add_enabled_ui(cfg!(windows), |ui| {
+                    ui.selectable_value(&mut self.mode, Mode::Agent, "Live · Vision Agent");
                     ui.selectable_value(&mut self.mode, Mode::Vision, "Live · Vision API");
                     ui.selectable_value(&mut self.mode, Mode::Lumine, "Live · Lumine");
                 })

@@ -10,7 +10,8 @@ use reqwest::{Client, Method, StatusCode, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::action::{self, Batch, Decision};
+use crate::action::{self, Batch, Decision, Slice};
+use crate::agent::{self, Turn};
 use crate::config::{Plan, PromptMode, Settings, duration};
 
 pub const GEMINI_ENDPOINT: &str =
@@ -158,8 +159,17 @@ pub struct Reply {
     pub action: Option<Batch>,
     pub decision: Option<Decision>,
     pub history: Option<Value>,
+    pub usage: Value,
     pub timing: Option<String>,
     pub latency: Duration,
+}
+
+pub struct AgentReply {
+    pub request_id: String,
+    pub turn: Turn,
+    pub schedule: Vec<Slice>,
+    pub latency: Duration,
+    pub usage: Value,
 }
 
 pub struct Backend {
@@ -333,6 +343,7 @@ impl Backend {
             reasoned: false,
             action: None,
             history: None,
+            usage: value["usage"].clone(),
             decision: None,
             timing,
             latency: started.elapsed(),
@@ -377,6 +388,44 @@ impl Backend {
             }
         }
         Ok(reply)
+    }
+
+    pub async fn complete_agent(
+        &self,
+        prompt: &str,
+        user: Value,
+        stop: &Stop,
+    ) -> std::result::Result<AgentReply, ApiError> {
+        let started = Instant::now();
+        let payload = json!({"model": self.model, "stream": false,
+            "messages": [{"role":"system", "content":prompt}, user],
+            "response_format": {"type":"json_schema", "json_schema":{
+                "name":"game_turn", "strict":true, "schema":agent::decision_schema()
+            }}
+        });
+        let (request_id, _, bytes) = self
+            .request(Method::POST, self.endpoint.clone(), Some(&payload), stop)
+            .await?;
+        let value: Value = serde_json::from_slice(&bytes)
+            .map_err(|error| ApiError::transport(error.to_string(), true))?;
+        if value["choices"][0]["finish_reason"]
+            .as_str()
+            .is_some_and(|reason| reason != "stop")
+        {
+            return Err(ApiError::invalid("Vision API did not finish the game turn"));
+        }
+        let turn: Turn = serde_json::from_str(&response_text(&value)?)
+            .map_err(|error| ApiError::invalid(error.to_string()))?;
+        let schedule = turn
+            .schedule()
+            .map_err(|error| ApiError::invalid(error.to_string()))?;
+        Ok(AgentReply {
+            request_id,
+            turn,
+            schedule,
+            latency: started.elapsed(),
+            usage: value["usage"].clone(),
+        })
     }
 
     async fn request(
@@ -488,6 +537,80 @@ pub fn encode_frame(image: &DynamicImage, max_size: (u32, u32)) -> Result<String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    #[tokio::test]
+    async fn vision_agent_posts_its_context_and_validates_the_returned_schedule() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim_end(), "POST /v1/chat/completions HTTP/1.1");
+            let mut length = 0;
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("Content-Length")
+                {
+                    length = value.trim().parse::<usize>().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["response_format"]["json_schema"]["name"], "game_turn");
+            assert_eq!(
+                body["messages"][1]["content"][2]["image_url"]["url"],
+                "data:image/jpeg;base64,frame"
+            );
+            let decision = json!({"next_goal":"Approach the door","milestone":"","complete":false,
+                "actions":[{"keys":["W"],"dx":0,"dy":0,"ticks":3}]})
+            .to_string();
+            let response =
+                json!({"choices":[{"finish_reason":"stop","message":{"content":decision}}],
+                "usage":{"total_tokens":89}})
+                .to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+        });
+        let backend = Backend {
+            client: Client::builder()
+                .timeout(Duration::from_secs(3))
+                .no_proxy()
+                .build()
+                .unwrap(),
+            endpoint: Url::parse(&url).unwrap(),
+            model: "fixture".into(),
+            key: None,
+            max_tokens: 512,
+            mode: PromptMode::Vision,
+        };
+        let reply = backend
+            .complete_agent(
+                "Open the door",
+                agent::Session::default().user_message("frame"),
+                &Stop::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.turn.next_goal, "Approach the door");
+        assert_eq!(reply.schedule.len(), 3);
+        assert_eq!(reply.usage["total_tokens"], 89);
+        worker.join().unwrap();
+    }
 
     #[test]
     fn endpoint_normalization() {

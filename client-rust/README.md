@@ -4,12 +4,13 @@ Windows 实时客户端提供桌面和命令行入口。桌面版可在 macOS �
 
 ## Windows 启动
 
-解压后双击 `lumine2-desktop.exe`。界面提供三种模式。
+解压后双击 `lumine2-desktop.exe`。界面提供以下模式。
 
 | 模式 | 使用方法 |
 | --- | --- |
 | **Live · Lumine** | 启动官方 SASH Server，填写连接地址，选择游戏及窗口，填写任务后启动。客户端通过 `/health` 获取 Instant 或 Adaptive Thinking 模式，通过 `/reset` 开始会话。 |
 | **Live · Vision API** | 选择 Windows 游戏窗口，填写视觉 API Key 和任务。默认连接 Gemini 3.5 Flash-Lite，每轮执行一个短动作。 |
+| **Live · Vision Agent** | 用同一视觉 API 运行带任务记忆的客户端。界面显示当前子目标及每轮动作。 |
 | **Screenshot** | 选择已有的 PNG、JPEG 或 WebP 截图，填写游戏名和任务。界面显示建议动作和耗时。 |
 
 实时会话可以用界面的 **Stop**、`Ctrl+F12` 或命令行的 `Ctrl+C` 停止。窗口失焦时松开客户端按下的键；过期的视觉 API 动作会被丢弃。
@@ -31,6 +32,28 @@ Windows 实时客户端提供桌面和命令行入口。桌面版可在 macOS �
 原版服务读取 `MODEL_API_URL` 或 `MODEL_BASE_URL`，也接受 `MODEL_NAME`、`MODEL_API_KEY`、`MODEL_TIMEOUT` 和 `MODEL_MAX_TOKENS`。视觉 API 读取 `GEMINI_API_KEY`，或使用 `VISION_API_URL`、`VISION_API_MODEL` 和 `VISION_API_KEY` 指定兼容的 HTTPS Chat Completions 服务。可以使用环境变量、在程序旁放置 `.env`，或者在桌面界面为本次会话输入。桌面端输入的 Key 只保存在当前进程的内存里。
 
 可以通过 `--config` 指定原有 `config.json`。在工作目录下放置 `prompts/games/` 可增加或覆盖游戏预设，`prompts/modes/` 可覆盖原版的模式模板。默认将实时会话写入 `execution_data/`，并为 Lumine 服务单独保存服务器配置日志。默认直接用 WGC 捕获游戏窗口，`--no-crop-window --monitor-index <编号>` 可改为捕获整块显示器。
+
+## 客户端记忆与动作回放
+
+在 Windows CLI 使用 `--vision-api --vision-agent` 启用 Agent 模式。客户端在本次会话内保留最近四轮观察和最多八条里程碑。每次请求最多包含当前帧、上一轮决策帧和一个里程碑截图。API 返回当前子目标、画面已确认的里程碑和最多四段动作。Rust 按 30 Hz 执行这些动作，每轮最长约 800 毫秒，执行后等待新画面再判断结果。过期回复、明显场景变化、失焦和停止都会取消动作并释放按键。会话记忆存放在进程内存中。
+
+从仓库根目录回放内置的三步开门任务。回放读取人工构造的截图和模拟回复，输出每轮目标和计划执行的按键。
+
+```sh
+cargo run --locked --manifest-path client-rust/Cargo.toml --bin lumine2-client -- \
+  --vision-replay client-rust/tests/fixtures/door/replay.json
+```
+
+二进制包也附带同一回放。解压后，在 Windows 运行 `./lumine2-client.exe --vision-replay fixtures/door/replay.json`，在 macOS 运行 `./lumine2-client --vision-replay fixtures/door/replay.json`。
+
+使用同一任务分别运行 **Live · Vision API** 和 **Live · Vision Agent**，每次指定不同的 JSONL 日志。以下命令对照两份日志的 API 请求数、动作状态、延迟和服务返回的 token 用量。
+
+```sh
+cargo run --locked --manifest-path client-rust/Cargo.toml --bin lumine2-client -- \
+  --vision-compare execution_data/baseline.jsonl execution_data/agent.jsonl
+```
+
+`complete` 表示模型根据当前截图报告任务完成。真机评测时应对照游戏画面核实任务结果。
 
 ## 从源码构建
 
