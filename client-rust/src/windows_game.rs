@@ -27,7 +27,8 @@ use windows_capture::settings::*;
 use windows_capture::window::Window;
 
 use crate::action::Slice;
-use crate::api::Stop;
+use crate::agent::{HISTORY_INTERVAL, MemoryFrame, RecentFrames};
+use crate::api::{Stop, encode_frame};
 use crate::config::Plan;
 use crate::run::{FrameData, Game, sleep_or_stop};
 
@@ -81,6 +82,7 @@ fn process_name(window: &Window) -> Result<String> {
 #[derive(Default)]
 struct Captured {
     frame: Option<FrameData>,
+    history: RecentFrames,
     closed: bool,
 }
 
@@ -90,16 +92,20 @@ struct Handler {
     last_frame: Option<Instant>,
     sequence: u64,
     crop_window: bool,
+    history_size: Option<(u32, u32)>,
+    next_sample: Option<Instant>,
 }
 
 impl GraphicsCaptureApiHandler for Handler {
-    type Flags = (Arc<Mutex<Captured>>, bool);
+    type Flags = (Arc<Mutex<Captured>>, bool, Option<(u32, u32)>);
     type Error = String;
 
     fn new(ctx: Context<Self::Flags>) -> std::result::Result<Self, String> {
         Ok(Self {
             shared: ctx.flags.0,
             crop_window: ctx.flags.1,
+            history_size: ctx.flags.2,
+            next_sample: None,
             scratch: Vec::new(),
             last_frame: None,
             sequence: 0,
@@ -133,7 +139,26 @@ impl GraphicsCaptureApiHandler for Handler {
         let rgba = RgbaImage::from_raw(width, height, pixels).ok_or("Invalid WGC frame layout")?;
         self.sequence += 1;
         let result = FrameData::new(self.sequence, time, DynamicImage::ImageRgba8(rgba));
-        self.shared.lock().map_err(|_| "Capture lock failed")?.frame = Some(result);
+        self.shared.lock().map_err(|_| "Capture lock failed")?.frame = Some(result.clone());
+        if let Some(size) = self.history_size
+            && self.next_sample.is_none_or(|next| time >= next)
+        {
+            let next = self.next_sample.unwrap_or(time) + HISTORY_INTERVAL;
+            self.next_sample = Some(if next <= time {
+                time + HISTORY_INTERVAL
+            } else {
+                next
+            });
+            // The capture worker samples even while the controller awaits an API reply.
+            // Keep JPEGs in memory, and never hold the capture lock while encoding.
+            if let Ok(jpeg) = encode_frame(&result.image, size) {
+                self.shared
+                    .lock()
+                    .map_err(|_| "Capture lock failed")?
+                    .history
+                    .push(MemoryFrame::new(time, jpeg));
+            }
+        }
         Ok(())
     }
 
@@ -150,6 +175,7 @@ fn start_capture<T: TryInto<GraphicsCaptureItemType> + Send + 'static>(
     item: T,
     frames: Arc<Mutex<Captured>>,
     crop_window: bool,
+    history_size: Option<(u32, u32)>,
 ) -> Result<CaptureControl<Handler, String>> {
     let settings = Settings::new(
         item,
@@ -159,7 +185,7 @@ fn start_capture<T: TryInto<GraphicsCaptureItemType> + Send + 'static>(
         MinimumUpdateIntervalSettings::Default,
         DirtyRegionSettings::Default,
         ColorFormat::Rgba8,
-        (frames, crop_window),
+        (frames, crop_window, history_size),
     );
     Handler::start_free_threaded(settings)
         .map_err(|error| anyhow!("Cannot start Windows Graphics Capture: {error}"))
@@ -225,9 +251,14 @@ impl WindowsGame {
         let frames = Arc::new(Mutex::new(Captured::default()));
         let capture = if plan.no_crop {
             let monitor = Monitor::from_index(plan.monitor).context("Invalid display index")?;
-            start_capture(monitor, Arc::clone(&frames), false)?
+            start_capture(monitor, Arc::clone(&frames), false, None)?
         } else {
-            start_capture(window, Arc::clone(&frames), true)?
+            start_capture(
+                window,
+                Arc::clone(&frames),
+                true,
+                plan.vision_agent.then_some(plan.frame_size),
+            )?
         };
         let mut game = Self {
             window,
@@ -269,6 +300,15 @@ impl Game for WindowsGame {
                 && GetForegroundWindow() == hwnd
                 && !IsIconic(hwnd).as_bool()
         }
+    }
+
+    fn history_before(&self, captured: Instant) -> Result<Vec<MemoryFrame>> {
+        Ok(self
+            .frames
+            .lock()
+            .map_err(|_| anyhow!("Capture lock failed"))?
+            .history
+            .before(captured))
     }
 
     fn mouse_epoch(&self) -> u64 {

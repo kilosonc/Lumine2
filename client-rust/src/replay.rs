@@ -2,12 +2,13 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::agent::{Session, Turn};
+use crate::agent::{DEFAULT_HISTORY_IMAGES, HISTORY_INTERVAL, Session, Turn};
 use crate::api::encode_frame;
 
 #[derive(Deserialize)]
@@ -35,6 +36,7 @@ pub fn run(path: &Path) -> Result<Value> {
     let mut trace = Vec::with_capacity(fixture.steps.len());
     let mut completed = false;
     let mut ticks = 0;
+    let start = Instant::now();
     for (index, step) in fixture.steps.into_iter().enumerate() {
         let step_number = index + 1;
         ensure!(
@@ -52,7 +54,8 @@ pub fn run(path: &Path) -> Result<Value> {
         let image = image::open(&image_path)
             .with_context(|| format!("Reading {}", image_path.display()))?;
         let jpeg = encode_frame(&image, (1280, 720))?;
-        let user = session.user_message(&jpeg);
+        let captured = start + HISTORY_INTERVAL.mul_f64(index as f64);
+        let user = session.user_message(&jpeg, captured, &[], DEFAULT_HISTORY_IMAGES);
         let image_count = user["content"]
             .as_array()
             .into_iter()
@@ -67,7 +70,7 @@ pub fn run(path: &Path) -> Result<Value> {
         let previous_goal = session.goal().to_owned();
         completed = step.reply.complete;
         let milestone = step.reply.milestone.clone();
-        session.record(jpeg, step.reply);
+        session.record(captured, jpeg, step.reply);
         trace.push(
             json!({"step":step_number,"image":step.image,"goal_before":previous_goal,
             "goal_after":session.goal(),"images_for_model":image_count,

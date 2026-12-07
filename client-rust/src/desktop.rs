@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use eframe::egui::{self, Color32, RichText};
+use lumine2_client_rs::agent::{DEFAULT_HISTORY_IMAGES, MAX_HISTORY_IMAGES};
 use lumine2_client_rs::api::{GEMINI_MODEL, Stop};
 use lumine2_client_rs::config::{Options, Settings};
 use lumine2_client_rs::run::{Event, run};
@@ -61,6 +62,7 @@ struct Desktop {
     max_steps: usize,
     monitor: usize,
     mouse_pause: f64,
+    history_images: usize,
     full_monitor: bool,
     selected_window: Option<isize>,
     #[cfg(windows)]
@@ -128,6 +130,7 @@ impl Desktop {
             max_steps: 0,
             monitor: 1,
             mouse_pause: 0.0,
+            history_images: DEFAULT_HISTORY_IMAGES,
             full_monitor: false,
             selected_window: None,
             #[cfg(windows)]
@@ -235,6 +238,7 @@ impl Desktop {
         options.user_mouse_pause_ms = self.mouse_pause;
         options.vision_api = vision;
         options.vision_agent = self.mode == Mode::Agent;
+        options.vision_history_images = options.vision_agent.then_some(self.history_images);
         if self.mode == Mode::Screenshot {
             options.vision_screenshot = Some(PathBuf::from(
                 trimmed(&self.screenshot).ok_or_else(|| anyhow::anyhow!("Choose a screenshot"))?,
@@ -378,6 +382,15 @@ impl Desktop {
         egui::CollapsingHeader::new("Advanced settings").show(ui, |ui| {
             field(ui, "Client config", &mut self.config, "Default config.json");
             field(ui, "Frame size", &mut self.frame_size, "1280x720");
+            if self.mode == Mode::Agent {
+                ui.horizontal(|ui| {
+                    ui.label("Historical images per request");
+                    ui.add(
+                        egui::DragValue::new(&mut self.history_images)
+                            .range(0..=MAX_HISTORY_IMAGES),
+                    );
+                });
+            }
             if self.mode != Mode::Screenshot {
                 field(ui, "JSONL log path", &mut self.log, "execution_data/");
                 ui.horizontal(|ui| {

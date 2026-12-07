@@ -12,7 +12,7 @@ use image::{DynamicImage, GenericImageView};
 use serde_json::{Value, json};
 
 use crate::action::{ACTION_HZ, Decision, Slice};
-use crate::agent::Session;
+use crate::agent::{MemoryFrame, Session};
 use crate::api::{ApiError, Backend, Reply, Stop, Stopped, VISION_DEADLINE, encode_frame};
 use crate::config::{ContinuityMode, Plan, PromptMode, Settings};
 
@@ -58,6 +58,9 @@ impl FrameData {
 
 pub trait Game {
     fn latest(&self) -> Result<Option<FrameData>>;
+    fn history_before(&self, _captured: Instant) -> Result<Vec<MemoryFrame>> {
+        Ok(Vec::new())
+    }
     fn focused(&self) -> bool;
     fn mouse_paused(&self) -> bool;
     fn mouse_epoch(&self) -> u64;
@@ -614,7 +617,9 @@ pub async fn run_agent_game(
         let pixels = Arc::clone(&frame.image);
         let viewport = plan.frame_size;
         let jpeg = tokio::task::spawn_blocking(move || encode_frame(&pixels, viewport)).await??;
-        let user = session.user_message(&jpeg);
+        let history = game.history_before(frame.captured)?;
+        let user =
+            session.user_message(&jpeg, frame.captured, &history, plan.vision_history_images);
         let images = user["content"]
             .as_array()
             .into_iter()
@@ -625,6 +630,7 @@ pub async fn run_agent_game(
         let response = backend.complete_agent(prompt, user, stop).await;
         let mut row = json!({"mode":"vision_agent","step":index+1,"timestamp":unix_time(),
             "observation_frame_id":frame.sequence,"images_for_model":images,
+            "buffered_history_frames":history.len(),"remembered_milestones":session.milestone_count(),
             "inference_latency_ms":ms(requested.elapsed())});
         let reply = match response {
             Ok(reply) => reply,
@@ -706,7 +712,7 @@ pub async fn run_agent_game(
             )
         };
         if accepted {
-            session.record(jpeg, reply.turn);
+            session.record(frame.captured, jpeg, reply.turn);
         }
         row["action_status"] = json!(status);
         row["active_goal"] = json!(session.goal());

@@ -601,7 +601,12 @@ mod tests {
         let reply = backend
             .complete_agent(
                 "Open the door",
-                agent::Session::default().user_message("frame"),
+                agent::Session::default().user_message(
+                    "frame",
+                    Instant::now(),
+                    &[],
+                    agent::DEFAULT_HISTORY_IMAGES,
+                ),
                 &Stop::default(),
             )
             .await

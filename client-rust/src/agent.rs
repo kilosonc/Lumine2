@@ -1,7 +1,8 @@
 //! Local session state and timing for a game agent backed by a stateless vision API.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -9,8 +10,13 @@ use serde_json::{Value, json};
 
 use crate::action::{ACTION_HZ, Slice, canonical_key};
 
-const RECENT_LIMIT: usize = 4;
-const MILESTONE_LIMIT: usize = 8;
+const MEMORY_WINDOW: Duration = Duration::from_secs(24);
+pub const HISTORY_INTERVAL: Duration = Duration::from_millis(200);
+const RECENT_LIMIT: usize = 120;
+const MILESTONE_LIMIT: usize = 15;
+pub const DEFAULT_HISTORY_IMAGES: usize = 8;
+pub const MAX_HISTORY_IMAGES: usize = RECENT_LIMIT + MILESTONE_LIMIT;
+const MAX_INLINE_IMAGE_BYTES: usize = 16_000_000;
 const MAX_ACTIONS: usize = 4;
 const MAX_TICKS: usize = 6;
 const MAX_KEYS: usize = 3;
@@ -139,11 +145,61 @@ pub fn control_prompt() -> String {
     )
 }
 
+#[derive(Clone)]
+pub struct MemoryFrame {
+    captured: Instant,
+    jpeg: Arc<str>,
+}
+
+impl MemoryFrame {
+    pub fn new(captured: Instant, jpeg: String) -> Self {
+        Self {
+            captured,
+            jpeg: jpeg.into(),
+        }
+    }
+}
+
+fn recent_at(captured: Instant, current: Instant) -> bool {
+    current
+        .checked_duration_since(captured)
+        .is_some_and(|age| age < MEMORY_WINDOW)
+}
+
+#[derive(Default)]
+pub struct RecentFrames(VecDeque<MemoryFrame>);
+
+impl RecentFrames {
+    pub fn push(&mut self, frame: MemoryFrame) {
+        let captured = frame.captured;
+        self.0
+            .retain(|previous| recent_at(previous.captured, captured));
+        self.0.push_front(frame);
+        self.0.truncate(RECENT_LIMIT);
+    }
+
+    pub fn before(&self, captured: Instant) -> Vec<MemoryFrame> {
+        self.0
+            .iter()
+            .filter(|frame| frame.captured < captured && recent_at(frame.captured, captured))
+            .cloned()
+            .collect()
+    }
+}
+
+struct Episode {
+    image: MemoryFrame,
+    note: String,
+    goal: String,
+    actions: Vec<Control>,
+}
+
 #[derive(Default)]
 pub struct Session {
     goal: String,
-    recent: VecDeque<(Arc<str>, Vec<Control>)>,
-    milestones: VecDeque<(Arc<str>, String)>,
+    recent: VecDeque<(Instant, Vec<Control>)>,
+    previous: Option<MemoryFrame>,
+    milestones: VecDeque<Episode>,
 }
 
 impl Session {
@@ -151,54 +207,131 @@ impl Session {
         &self.goal
     }
 
-    pub fn user_message(&self, latest: &str) -> Value {
+    pub fn milestone_count(&self) -> usize {
+        self.milestones.len()
+    }
+
+    pub fn user_message(
+        &self,
+        latest: &str,
+        captured: Instant,
+        frames: &[MemoryFrame],
+        image_limit: usize,
+    ) -> Value {
         let mut content = vec![json!({"type":"text", "text":json!({
             "active_goal": self.goal,
-            "recent_executed_actions_newest_first": self.recent.iter().map(|(_, actions)| actions).collect::<Vec<_>>(),
-            "confirmed_milestones_newest_first": self.milestones.iter().map(|(_, note)| note).collect::<Vec<_>>()
+            "recent_executed_actions_newest_first": self.recent.iter().filter(|(at, actions)|
+                !actions.is_empty() && recent_at(*at, captured)).map(|(at, actions)| json!({
+                    "frame_age_ms": captured.duration_since(*at).as_millis(), "actions": actions
+                })).collect::<Vec<_>>(),
+            "confirmed_milestones_newest_first": self.milestones.iter().map(|episode| json!({
+                "milestone": episode.note, "goal": episode.goal, "actions": episode.actions
+            })).collect::<Vec<_>>()
         }).to_string()})];
-        let checkpoint = self.milestones.front().map(|(image, _)| image.as_ref());
-        let previous = self.recent.front().map(|(image, _)| image.as_ref());
-        for (label, image) in [
-            (
-                "Earlier confirmed milestone",
-                checkpoint.filter(|image| *image != latest && Some(*image) != previous),
-            ),
-            (
-                "Previous decision frame",
-                previous.filter(|image| *image != latest),
-            ),
-            ("Current frame for the next decision", Some(latest)),
-        ] {
-            if let Some(jpeg) = image {
-                content.push(json!({"type":"text", "text":label}));
-                content.push(json!({"type":"image_url", "image_url":{"url":format!("data:image/jpeg;base64,{jpeg}")}}));
+        let image_limit = image_limit.min(MAX_HISTORY_IMAGES);
+        let mut bytes = MAX_INLINE_IMAGE_BYTES.saturating_sub(latest.len());
+        let mut sent = HashSet::from([latest]);
+        let episode_limit = if image_limit == 0 {
+            0
+        } else {
+            (image_limit / 4).max(1)
+        };
+        let mut selected = 0;
+        for episode in &self.milestones {
+            if selected >= episode_limit {
+                break;
+            }
+            if try_image(&mut sent, &mut bytes, &episode.image.jpeg) {
+                append_image(
+                    &mut content,
+                    format!("Confirmed milestone: {}", episode.note),
+                    &episode.image.jpeg,
+                );
+                selected += 1;
             }
         }
+        let mut recent = frames
+            .iter()
+            .filter(|frame| frame.captured < captured && recent_at(frame.captured, captured))
+            .collect::<Vec<_>>();
+        if let Some(previous) = &self.previous
+            && recent_at(previous.captured, captured)
+            && !recent
+                .iter()
+                .any(|frame| frame.captured == previous.captured)
+        {
+            recent.push(previous);
+        }
+        recent.sort_unstable_by_key(|frame| frame.captured);
+        let count = (image_limit - selected).min(recent.len());
+        let mut sampled = Vec::new();
+        for index in (0..count).rev() {
+            let position = if count == 1 {
+                recent.len() - 1
+            } else {
+                index * (recent.len() - 1) / (count - 1)
+            };
+            let frame = recent[position];
+            if try_image(&mut sent, &mut bytes, &frame.jpeg) {
+                sampled.push(frame);
+            }
+        }
+        for frame in sampled.into_iter().rev() {
+            append_image(
+                &mut content,
+                format!(
+                    "Recent frame, {:.1} seconds before current",
+                    captured.duration_since(frame.captured).as_secs_f64()
+                ),
+                &frame.jpeg,
+            );
+        }
+        append_image(&mut content, "Current frame for the next decision", latest);
         json!({"role":"user", "content":content})
     }
 
     /// Commit only after the game runner has accepted and completed the turn.
-    pub fn record(&mut self, jpeg: String, turn: Turn) {
+    pub fn record(&mut self, observed_at: Instant, jpeg: String, turn: Turn) {
         let goal = turn.next_goal.trim();
         if !goal.is_empty() {
             self.goal = goal.to_owned();
         }
-        let image: Arc<str> = jpeg.into();
+        let image = MemoryFrame::new(observed_at, jpeg);
         let milestone = turn.milestone.trim();
         if !milestone.is_empty()
             && self
                 .milestones
                 .front()
-                .is_none_or(|(_, note)| note != milestone)
+                .is_none_or(|episode| episode.note != milestone)
         {
-            self.milestones
-                .push_front((Arc::clone(&image), milestone.to_owned()));
+            self.milestones.push_front(Episode {
+                image: image.clone(),
+                note: milestone.to_owned(),
+                goal: self.goal.clone(),
+                actions: turn.actions.clone(),
+            });
             self.milestones.truncate(MILESTONE_LIMIT);
         }
-        self.recent.push_front((image, turn.actions));
+        self.previous = Some(image);
+        self.recent.retain(|(at, _)| recent_at(*at, observed_at));
+        self.recent.push_front((observed_at, turn.actions));
         self.recent.truncate(RECENT_LIMIT);
     }
+}
+
+fn try_image<'a>(sent: &mut HashSet<&'a str>, bytes: &mut usize, jpeg: &'a str) -> bool {
+    if jpeg.len() > *bytes || !sent.insert(jpeg) {
+        return false;
+    }
+    *bytes -= jpeg.len();
+    true
+}
+
+fn append_image(content: &mut Vec<Value>, label: impl Into<String>, jpeg: &str) {
+    content.push(json!({"type":"text", "text":label.into()}));
+    content.push(
+        json!({"type":"image_url", "image_url":{"url":format!("data:image/jpeg;base64,{jpeg}")}}),
+    );
 }
 
 #[cfg(test)]
@@ -238,15 +371,26 @@ mod tests {
     #[test]
     fn retains_milestone_after_recent_frames_roll_over_and_limits_uploads() {
         let mut session = Session::default();
+        let start = Instant::now();
         session.record(
+            start,
             "bridge".into(),
             turn("Find the guard", "Reached the bridge"),
         );
         for index in 0..RECENT_LIMIT + 2 {
-            session.record(format!("scene{index}"), turn("", ""));
+            session.record(
+                start + HISTORY_INTERVAL * (index + 1) as u32,
+                format!("scene{index}"),
+                turn("", ""),
+            );
         }
         assert_eq!(session.recent.len(), RECENT_LIMIT);
-        let message = session.user_message("live");
+        let message = session.user_message(
+            "live",
+            start + Duration::from_secs(25),
+            &[],
+            DEFAULT_HISTORY_IMAGES,
+        );
         let images = message["content"]
             .as_array()
             .unwrap()
@@ -257,11 +401,70 @@ mod tests {
             images,
             [
                 "data:image/jpeg;base64,bridge",
-                "data:image/jpeg;base64,scene5",
+                "data:image/jpeg;base64,scene121",
                 "data:image/jpeg;base64,live"
             ]
         );
         let text = message["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("Find the guard") && text.contains("Reached the bridge"));
+    }
+
+    #[test]
+    fn uses_only_past_history_and_samples_across_the_24_second_window() {
+        let start = Instant::now();
+        let mut history = RecentFrames::default();
+        for index in 0..=125_u32 {
+            history.push(MemoryFrame::new(
+                start + HISTORY_INTERVAL * index,
+                format!("frame{index}"),
+            ));
+        }
+        let current = start + Duration::from_secs(25);
+        assert_eq!(history.0.len(), 120);
+        let before = history.before(current);
+        assert_eq!(before.len(), 119);
+        let session = Session::default();
+        let message = session.user_message("now", current, &before, 3);
+        let images = message["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["image_url"]["url"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            images,
+            [
+                "data:image/jpeg;base64,frame6",
+                "data:image/jpeg;base64,frame65",
+                "data:image/jpeg;base64,frame124",
+                "data:image/jpeg;base64,now"
+            ]
+        );
+        assert!(history.before(current + MEMORY_WINDOW).is_empty());
+    }
+
+    #[test]
+    fn milestones_evict_the_oldest_and_upload_limits_do_not_remove_notes() {
+        let start = Instant::now();
+        let mut session = Session::default();
+        for index in 0..16_u32 {
+            session.record(
+                start + Duration::from_secs(u64::from(index)),
+                format!("event{index}"),
+                turn("Find the exit", &format!("Marker #{index}:")),
+            );
+        }
+        assert_eq!(session.milestone_count(), 15);
+        let message = session.user_message("latest", start + Duration::from_secs(17), &[], 0);
+        let parts = message["content"].as_array().unwrap();
+        assert_eq!(
+            parts
+                .iter()
+                .filter(|part| part["type"] == "image_url")
+                .count(),
+            1
+        );
+        let notes = parts[0]["text"].as_str().unwrap();
+        assert!(!notes.contains("Marker #0:") && notes.contains("Marker #15:"));
     }
 }

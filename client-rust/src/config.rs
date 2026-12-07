@@ -8,6 +8,7 @@ use clap::Parser;
 use serde::Deserialize;
 
 use crate::action::canonical_key;
+use crate::agent::{DEFAULT_HISTORY_IMAGES, MAX_HISTORY_IMAGES};
 
 const BUILTIN_CONFIG: &str = include_str!("../../client/config.json");
 const BUILTIN_GAMES: &[(&str, &str)] = &[
@@ -74,6 +75,9 @@ pub struct Options {
     /// Use client-managed game memory and timed action segments in live vision mode.
     #[arg(long, requires = "vision_api", conflicts_with = "vision_screenshot")]
     pub vision_agent: bool,
+    /// Maximum historical images sent per agent request, excluding the current frame.
+    #[arg(long, requires = "vision_agent")]
+    pub vision_history_images: Option<usize>,
     /// Replay a local screenshot and mock response fixture without sending input or calling an API.
     #[arg(long, conflicts_with_all = ["vision_api", "vision_screenshot", "vision_agent"])]
     pub vision_replay: Option<PathBuf>,
@@ -279,6 +283,13 @@ impl Settings {
             "The agent mode requires live vision API input"
         );
         let extension = config.action_continuity;
+        let vision_history_images = options
+            .vision_history_images
+            .unwrap_or(DEFAULT_HISTORY_IMAGES);
+        ensure!(
+            vision_history_images <= MAX_HISTORY_IMAGES,
+            "Vision history images must be 0–{MAX_HISTORY_IMAGES}"
+        );
         let handoff = game_config
             .handoff_release_keys
             .unwrap_or(config.default_handoff_release_keys);
@@ -300,6 +311,7 @@ impl Settings {
             process_name,
             vision_api: options.vision_api,
             vision_agent: options.vision_agent,
+            vision_history_images,
             screenshot: options.vision_screenshot,
             endpoint: options.model_api_url,
             monitor: options.monitor_index,
@@ -375,6 +387,7 @@ pub struct Plan {
     pub process_name: Option<String>,
     pub vision_api: bool,
     pub vision_agent: bool,
+    pub vision_history_images: usize,
     pub screenshot: Option<PathBuf>,
     pub endpoint: Option<String>,
     pub monitor: usize,
