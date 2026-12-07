@@ -146,6 +146,8 @@ python -m sash.server --port 8000 --idle-reset-secs 3600
 
 ### 3. 安装 Client 并运行游戏测试
 
+也可使用 [Rust 桌面与命令行客户端](client-rust/README.md)，连接原版 SASH 服务或通用视觉 API。
+
 > **推荐游戏与 Windows 设置：**
 > 为获得最优表现，请使用 **1080p（1920×1080）** 分辨率，将 Windows 显示缩放设为 **100%**，鼠标保持**默认指针灵敏度**并**关闭“提高指针精确度”**；游戏内界面与 HUD 语言建议设为**中文或英文**。
 

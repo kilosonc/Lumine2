@@ -146,6 +146,8 @@ The first launch compiles and caches kernels, so it takes a little longer. As wi
 
 ### 3. Install Client and Run a Game Test
 
+The [Rust desktop and command-line client](client-rust/README.md) can connect to the original SASH server or a general-purpose vision API.
+
 > **Recommended Game & Windows Settings:**
 > For optimal performance, set the resolution to **1080p (1920×1080)**, Windows display scaling to **100%**, and mouse settings to **default pointer sensitivity** with **"Enhance pointer precision" disabled**. Setting the in-game UI/HUD language to **Chinese or English** is also recommended.
 
