@@ -89,6 +89,15 @@ python run.py --game cyberpunk_2077_en --model-api-url http://127.0.0.1:8765
 
 连接其他支持图片输入和 `json_schema` 结构化输出的 Chat Completions 服务时，在 `client/.env` 中设置 `VISION_API_URL`（完整的 HTTPS 补全地址）、`VISION_API_MODEL` 和 `VISION_API_KEY`。`--model-api-url` 可覆盖本次地址。游戏进程名来自 `config.json`，也可通过 `--process-name` 指定。将游戏窗口放在 `--monitor-index` 对应的显示器上。
 
+没有游戏预设时，可用 `--game` 传游戏名，并用 `--process-name` 指定 Windows 游戏进程。模型根据屏幕提示和 `--instruction` 判断当前动作。
+
+也可以传一张已有截图，仅向 API 请求动作建议。这个入口不连接游戏窗口或发送键鼠动作，可在已安装客户端 Python 依赖的 Windows、macOS 或 Linux 上运行。
+
+```powershell
+python run.py --vision-api --game "明日方舟：终末地" --vision-screenshot ".\endfield.png" `
+  --instruction "识别画面上可见的交互键。如果没有交互提示，就等待。"
+```
+
 ### 可选的自适应移动续接
 
 默认沿用已有的批次松键配置。若希望在等待下一批动作时短暂保持已按住的移动键，可把以下设置合并到现有配置中。

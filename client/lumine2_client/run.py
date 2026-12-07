@@ -3,7 +3,6 @@
 from collections import deque
 from dataclasses import dataclass
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-import json
 import time
 
 from lumine2_client.step_log import StepLogger
@@ -370,7 +369,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
 def run_vision_loop(game, model, args, fout, *, system_prompt):
     from lumine2_client.env.mouse_guard import UserMouseGuard
     from lumine2_client.model.inference import error_details, process_frame
-    from lumine2_client.model.vision_api import MAX_ACTION_AGE_SECONDS, parse_vision_action
+    from lumine2_client.model.vision_api import MAX_ACTION_AGE_SECONDS, parse_vision_action, vision_messages
 
     # A later screenshot must show the result of the previous action.
     recent_actions = deque(maxlen=4)
@@ -394,13 +393,7 @@ def run_vision_loop(game, model, args, fout, *, system_prompt):
                 image = process_frame(frame)
                 if not image:
                     raise RuntimeError("Cannot encode the game-window screenshot")
-                messages = [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": [
-                        {"type": "text", "text": "Recently executed actions: " + json.dumps(list(recent_actions))},
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image}"}},
-                    ]},
-                ]
+                messages = vision_messages(system_prompt, image, recent_actions)
                 started = time.monotonic()
                 step += 1
                 record = dict(metadata, observation_index=step - 1, mode="vision_api")

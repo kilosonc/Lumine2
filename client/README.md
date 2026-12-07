@@ -89,6 +89,14 @@ The client sends screenshots cropped to the selected game window. Each reply can
 
 To use another Chat Completions endpoint with vision and `json_schema` support, set `VISION_API_URL` (the full HTTPS completion URL), `VISION_API_MODEL`, and `VISION_API_KEY` in `client/.env`. `--model-api-url` can override the endpoint for one run. Set the game process name in `config.json` or pass `--process-name`. Keep the game on the display selected by `--monitor-index`.
 
+For an unlisted game, pass its title with `--game` and its Windows executable with `--process-name`. The model uses on-screen prompts and `--instruction` to choose an action.
+
+Pass an existing screenshot to get a proposed action without connecting to a game window or sending input. This works on Windows, macOS and Linux with the client Python dependencies installed.
+
+```sh
+python run.py --vision-api --game "Arknights: Endfield" --vision-screenshot endfield.png --instruction "Identify the visible interaction key. Wait if there is no prompt."
+```
+
 ### Optional adaptive movement handoff
 
 The default handoff uses the existing release-key configuration. To continue a held movement while the next action is pending, merge these settings into your game's configuration.

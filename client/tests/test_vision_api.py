@@ -1,3 +1,5 @@
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -8,9 +10,10 @@ from types import ModuleType
 import unittest
 from unittest.mock import Mock, patch
 
+import cv2
 import numpy as np
 
-from lumine2_client.cli import parse_args
+from lumine2_client.cli import parse_args, select_game
 from lumine2_client.model.vision_api import GEMINI_ENDPOINT, GEMINI_MODEL, parse_vision_action
 from lumine2_client.run import main
 
@@ -34,6 +37,35 @@ class VisionApiTests(unittest.TestCase):
     def test_vision_api_cannot_use_full_monitor_capture(self):
         with self.assertRaises(SystemExit):
             parse_args(["--vision-api", "--no-crop-window"])
+
+    def test_unlisted_game_requires_vision_mode(self):
+        with self.assertRaisesRegex(ValueError, "No prompt for game"):
+            select_game(parse_args(["--game", "Endfield"]), ["cyberpunk_2077_en"])
+
+    def test_analyze_unlisted_game_screenshot_without_opening_a_game(self):
+        response = Mock(status_code=200, headers={}, content=json.dumps({"choices": [
+            {"message": {"content": json.dumps(PRESS)}, "finish_reason": "stop"},
+        ]}).encode())
+        output = StringIO()
+        with (TemporaryDirectory() as directory,
+              patch.dict(os.environ, {"GEMINI_API_KEY": "example-key"}, clear=True),
+              patch("lumine2_client.model.vision_api._load_dotenv"),
+              patch("lumine2_client.cli.StopController") as controller,
+              patch("requests.Session.post", return_value=response) as request,
+              redirect_stdout(output)):
+            screenshot = Path(directory) / "终末地.png"
+            ok, encoded = cv2.imencode(".png", np.zeros((64, 64, 3), dtype=np.uint8))
+            self.assertTrue(ok)
+            screenshot.write_bytes(encoded.tobytes())
+            main(["--vision-api", "--game", "明日方舟：终末地", "--vision-screenshot", str(screenshot),
+                  "--instruction", "识别画面中的交互按键"])
+
+        controller.assert_not_called()
+        self.assertEqual(PRESS, json.loads(output.getvalue()))
+        payload = json.loads(request.call_args.kwargs["data"])
+        self.assertIn("明日方舟：终末地", payload["messages"][0]["content"])
+        self.assertIn("Follow visible in-game key prompts", payload["messages"][0]["content"])
+        self.assertTrue(payload["messages"][1]["content"][1]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
 
     def test_cli_sends_screenshot_then_executes_only_valid_fresh_actions(self):
         env_module = ModuleType("lumine2_client.env.game_env")

@@ -2,6 +2,7 @@
 
 import argparse
 from datetime import datetime
+import json
 import os
 from pathlib import Path
 
@@ -22,7 +23,7 @@ def parse_args(argv=None):
     parser.add_argument("--process-name",
                         help="Running game executable name, e.g. GTA5.exe (used to focus the game window); "
                              "overrides games.<game>.process_name in config.json")
-    parser.add_argument("--game", help="Prompt name in prompts/games/; omit to choose interactively")
+    parser.add_argument("--game", help="Game prompt name, or a game title in --vision-api mode")
     parser.add_argument("--start-delay", type=float, default=5,
                         help="Seconds before focusing/controlling the game (default: %(default)s)")
     parser.add_argument("--monitor-index", type=int, default=1)
@@ -40,6 +41,8 @@ def parse_args(argv=None):
                         help="Use a compatible model service for this run; overrides MODEL_API_URL and MODEL_BASE_URL")
     parser.add_argument("--vision-api", action="store_true",
                         help="Send game-window screenshots to a vision API for short, low-frequency actions")
+    parser.add_argument("--vision-screenshot", type=Path, metavar="FILE",
+                        help="Analyze one saved screenshot with --vision-api and print its suggested action")
     args = parser.parse_args(argv)
     if args.model_api_url is not None:
         from lumine2_client.model.client import normalize_endpoint
@@ -52,6 +55,10 @@ def parse_args(argv=None):
         args.process_name = args.process_name.strip()
         if not args.process_name:
             parser.error("--process-name must not be empty")
+    if args.game is not None:
+        args.game = args.game.strip()
+        if not args.game:
+            parser.error("--game must not be empty")
     if args.instruction is not None and not args.instruction.strip():
         parser.error("--instruction must not be empty")
     if not 0 <= args.start_delay < float("inf"):
@@ -62,6 +69,8 @@ def parse_args(argv=None):
         parser.error("--monitor-index must be >= 1 and --max-steps must be >= 0")
     if args.vision_api and args.no_crop_window:
         parser.error("--vision-api requires game-window capture")
+    if args.vision_screenshot is not None and not args.vision_api:
+        parser.error("--vision-screenshot requires --vision-api")
     args.frame_size = args.frame_size or os.environ.get("LUMINE_FRAME_SIZE") or DEFAULT_FRAME_SIZE
     try:
         parse_frame_size(args.frame_size)
@@ -88,7 +97,9 @@ def list_games():
 
 
 def select_game(args, games):
-    """Resolve --game, or ask for it, before connecting to the model server."""
+    """Resolve --game or ask for a preset, before connecting to the model server."""
+    if args.vision_api and args.game is not None:
+        return args.game
     if not games:
         raise ValueError(f"No game prompts found in {GAME_ROOT}")
     if args.game is None:
@@ -140,24 +151,29 @@ def run_evaluation(run_loop, argv=None, *, vision_loop=None):
     args = parse_args(argv)
     games = list_games()
     select_game(args, games)
-    apply_config(args, games)
-    if args.vision_api and not args.process_name:
+    has_preset = args.game in games
+    apply_config(args, games if has_preset else [*games, args.game])
+    if args.vision_api and args.vision_screenshot is None and not args.process_name:
         raise ValueError("--vision-api requires a process name in the game config or --process-name")
-    print(f"Instruction: {args.instruction}", flush=True)
-    print(f"Keys released at batch handoff: {', '.join(sorted(args.handoff_release_keys)) or '(none)'}", flush=True)
-    from lumine2_client.env.game_env import GeneralGameEnv
     from lumine2_client.model.client import make_model_client
     from lumine2_client.model.inference import set_target_frame_size
+    resolved_size = set_target_frame_size(args.frame_size)
     if args.vision_api:
-        from lumine2_client.model.vision_api import build_vision_prompt, make_vision_api_client
+        from lumine2_client.model.vision_api import analyze_screenshot, build_vision_prompt, make_vision_api_client
 
-        client = make_vision_api_client(endpoint=args.model_api_url)
-        game_prompt = (GAME_ROOT / f"{args.game}.txt").read_text(encoding="utf-8-sig")
+        game_prompt = (GAME_ROOT / f"{args.game}.txt").read_text(encoding="utf-8-sig") if has_preset else ""
         system_prompt = build_vision_prompt(game_prompt, args.game, args.instruction)
+        client = make_vision_api_client(endpoint=args.model_api_url)
+        if args.vision_screenshot is not None:
+            with client:
+                decision = analyze_screenshot(client, args.vision_screenshot, system_prompt)
+            print(json.dumps(decision, ensure_ascii=False), flush=True)
+            return
         print(f"Vision API: {client.model} at {client.api_url}", flush=True)
     else:
         client = make_model_client(endpoint=args.model_api_url)
-    resolved_size = set_target_frame_size(args.frame_size)
+    print(f"Instruction: {args.instruction}", flush=True)
+    print(f"Keys released at batch handoff: {', '.join(sorted(args.handoff_release_keys)) or '(none)'}", flush=True)
     size_label = f"{resolved_size[0]}x{resolved_size[1]}" if resolved_size else "auto (capped at 1920x1080)"
     print(f"Capture: {'full monitor' if args.no_crop_window else 'game window crop'} -> model input {size_label}", flush=True)
     save_path = args.execution_data_path or Path(
@@ -168,6 +184,8 @@ def run_evaluation(run_loop, argv=None, *, vision_loop=None):
     print("Press Ctrl+F12 to stop at any time (Ctrl+C also works).", flush=True)
     try:
         with client, StopController() as stop:
+            from lumine2_client.env.game_env import GeneralGameEnv
+
             model = InterruptibleModel(client, stop)
             if not args.vision_api:
                 server_config = stop.call(client.check_server_config, log_path=save_path)
